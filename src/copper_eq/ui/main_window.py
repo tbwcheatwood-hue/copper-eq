@@ -102,6 +102,9 @@ LIVE_DEBOUNCE_MS = 30
 PIXEL_TICK_MS = 16
 HISTORY_LIMIT = 100
 HISTORY_COALESCE_S = 0.8
+#: Octave centres used for the flat starter layout of a fresh session.
+FLAT_BAND_FREQS: tuple[float, ...] = (32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0)
+FLAT_BAND_Q = 1.41
 
 
 def _hz_to_knob(hz: float) -> float:
@@ -478,6 +481,9 @@ class MainWindow(QMainWindow):
         column.setContentsMargins(0, 0, 4, 0)
         column.setSpacing(10)
 
+        # -- band editor (first: the thing you actually adjust) ---------- #
+        column.addWidget(self._build_band_card())
+
         # -- output ----------------------------------------------------- #
         output_card = SectionCard("Output device")
         self._device_combo = QComboBox()
@@ -552,47 +558,6 @@ class MainWindow(QMainWindow):
         view_card.body_layout().addWidget(self._graphic_control)
         column.addWidget(view_card)
 
-        # -- band editor ------------------------------------------------ #
-        band_card = SectionCard("Band")
-        self._band_title = ValueDisplay("no band selected")
-        band_card.body_layout().addWidget(self._band_title)
-
-        self._type_combo = QComboBox()
-        for kind in FilterType:
-            self._type_combo.addItem(kind.display_name, kind.value)
-        self._type_combo.currentIndexChanged.connect(self._on_type_changed)
-        band_card.body_layout().addWidget(self._type_combo)
-
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(6)
-        grid.setVerticalSpacing(4)
-        self._freq_knob = Knob("Freq", 0.0, FREQ_KNOB_MAX, 0.0, "", decimals=0)
-        self._freq_knob.set_value_formatter(lambda position: format_hz(_knob_to_hz(position)))
-        self._freq_knob.valueChanged.connect(self._on_freq_knob)
-        self._gain_knob = Knob("Gain", GAIN_MIN, GAIN_MAX, 0.0, " dB", decimals=1, default_value=0.0)
-        self._gain_knob.valueChanged.connect(self._on_gain_knob)
-        self._q_knob = Knob("Q", 0.0, Q_KNOB_MAX, 0.0, "", decimals=0)
-        self._q_knob.set_value_formatter(lambda position: format_q(_knob_to_q(position)))
-        self._q_knob.valueChanged.connect(self._on_q_knob)
-        grid.addWidget(self._freq_knob, 0, 0)
-        grid.addWidget(self._gain_knob, 0, 1)
-        grid.addWidget(self._q_knob, 0, 2)
-        band_card.body_layout().addLayout(grid)
-
-        band_actions = QHBoxLayout()
-        self._enable_switch = ToggleSwitch("On")
-        self._enable_switch.toggled.connect(self._set_band_enabled)
-        band_actions.addWidget(self._enable_switch)
-        self._add_button = QPushButton("Add band")
-        self._add_button.clicked.connect(self._add_band)
-        band_actions.addWidget(self._add_button)
-        self._delete_button = QPushButton("Delete")
-        self._delete_button.clicked.connect(self._delete_band)
-        band_actions.addWidget(self._delete_button)
-        band_actions.addStretch(1)
-        band_card.body_layout().addLayout(band_actions)
-        column.addWidget(band_card)
-
         # -- metering --------------------------------------------------- #
         meter_card = SectionCard("Levels")
         self._meter_in_widget = StereoMeter("IN  pre-EQ")
@@ -631,6 +596,52 @@ class MainWindow(QMainWindow):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setFixedWidth(316)
         return scroll
+
+    def _build_band_card(self) -> SectionCard:
+        band_card = SectionCard("Band")
+        self._band_title = ValueDisplay("no band selected")
+        self._band_title.setToolTip(
+            "Drag a node on the graph, double-click empty graph space to add a band, "
+            "or press Add band"
+        )
+        band_card.body_layout().addWidget(self._band_title)
+
+        self._type_combo = QComboBox()
+        for kind in FilterType:
+            self._type_combo.addItem(kind.display_name, kind.value)
+        self._type_combo.currentIndexChanged.connect(self._on_type_changed)
+        band_card.body_layout().addWidget(self._type_combo)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(4)
+        self._freq_knob = Knob("Freq", 0.0, FREQ_KNOB_MAX, 0.0, "", decimals=0)
+        self._freq_knob.set_value_formatter(lambda position: format_hz(_knob_to_hz(position)))
+        self._freq_knob.valueChanged.connect(self._on_freq_knob)
+        self._gain_knob = Knob("Gain", GAIN_MIN, GAIN_MAX, 0.0, " dB", decimals=1, default_value=0.0)
+        self._gain_knob.valueChanged.connect(self._on_gain_knob)
+        self._q_knob = Knob("Q", 0.0, Q_KNOB_MAX, 0.0, "", decimals=0)
+        self._q_knob.set_value_formatter(lambda position: format_q(_knob_to_q(position)))
+        self._q_knob.valueChanged.connect(self._on_q_knob)
+        grid.addWidget(self._freq_knob, 0, 0)
+        grid.addWidget(self._gain_knob, 0, 1)
+        grid.addWidget(self._q_knob, 0, 2)
+        band_card.body_layout().addLayout(grid)
+
+        band_actions = QHBoxLayout()
+        self._enable_switch = ToggleSwitch("On")
+        self._enable_switch.toggled.connect(self._set_band_enabled)
+        band_actions.addWidget(self._enable_switch)
+        self._add_button = QPushButton("Add band")
+        self._add_button.setToolTip("Add a band at 1 kHz (or double-click the graph)")
+        self._add_button.clicked.connect(self._add_band)
+        band_actions.addWidget(self._add_button)
+        self._delete_button = QPushButton("Delete")
+        self._delete_button.clicked.connect(self._delete_band)
+        band_actions.addWidget(self._delete_button)
+        band_actions.addStretch(1)
+        band_card.body_layout().addLayout(band_actions)
+        return band_card
 
     def _build_footer(self) -> QHBoxLayout:
         footer = QHBoxLayout()
@@ -691,6 +702,7 @@ class MainWindow(QMainWindow):
     # startup
     # ------------------------------------------------------------------ #
     def _startup(self) -> None:
+        self._seed_flat_bands()
         self._watcher.start()
         self._refresh_presets()
         heal = _Task(lambda: self.controller.ensure_routing(self._target), self)
@@ -699,6 +711,27 @@ class MainWindow(QMainWindow):
         self._track(heal)
         heal.start()
         QTimer.singleShot(150, self._resolve_startup_target)
+
+    def _seed_flat_bands(self) -> None:
+        """Start a fresh session with a flat 10-band layout to drag.
+
+        Without this an empty state renders a curve with no nodes, so there is
+        nothing to grab on the graph. Every seeded band is at 0 dB, so the
+        audio stays bit-transparent until the user moves something.
+        """
+        if self.state.bands:
+            if not self._selected_id:
+                self._selected_id = self.state.sorted_bands()[0].id
+                self._refresh_band_editor()
+                self.canvas.select_band(self._selected_id)
+            return
+        for freq in FLAT_BAND_FREQS:
+            self.state.add_band(freq=freq, gain=0.0, q=FLAT_BAND_Q)
+        if self.state.bands:
+            self._selected_id = self.state.sorted_bands()[0].id
+            self.canvas.select_band(self._selected_id)
+        self._refresh_all()
+        self._on_state_changed(structural=True)
 
     def _after_self_heal(self, result: object) -> None:
         steps = result if isinstance(result, list) else []

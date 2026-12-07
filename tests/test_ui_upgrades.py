@@ -5,6 +5,8 @@ from __future__ import annotations
 import time
 
 import pytest
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtTest import QTest
 
 from copper_eq.model import FilterType, snap_frequency
 from copper_eq.presets import PresetManager
@@ -146,6 +148,45 @@ def test_settings_are_saved_on_shutdown(window, paths) -> None:
     win._shutdown()
     saved = load_settings(paths.settings_file)
     assert saved.snap_frequency is True
+
+
+def test_graph_node_can_be_dragged_with_the_mouse(window, qapp) -> None:
+    """A real press/drag/release on a node edits that band (no exception)."""
+    win, _controller = window
+    win._add_band()
+    band = win.state.bands[0]
+    win._selected_id = band.id
+    win.canvas.select_band(band.id)
+    win.show()
+    for _ in range(6):
+        qapp.processEvents()
+    canvas = win.canvas
+    start = canvas._widget_pos(canvas._scene_point_for_band(band))
+    QTest.mousePress(
+        canvas.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start
+    )
+    qapp.processEvents()
+    assert canvas._drag_id == band.id
+    end = start + QPoint(0, -50)
+    QTest.mouseMove(canvas.viewport(), end, 20)
+    qapp.processEvents()
+    QTest.mouseRelease(
+        canvas.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, end
+    )
+    qapp.processEvents()
+    assert band.gain > 1.0
+    assert win._gain_knob.value() == pytest.approx(band.gain, abs=0.05)
+
+
+def test_seed_flat_bands_gives_a_fresh_session_something_to_drag(window) -> None:
+    win, _controller = window
+    assert win.state.bands == []
+    win._seed_flat_bands()
+    assert len(win.state.bands) == 10
+    assert all(band.gain == 0.0 for band in win.state.bands)
+    assert win._selected_id == win.state.sorted_bands()[0].id
+    win._seed_flat_bands()
+    assert len(win.state.bands) == 10
 
 
 def test_ab_slots_keep_independent_bands(window) -> None:

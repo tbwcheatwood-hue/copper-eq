@@ -120,11 +120,34 @@ class _LockedViewBox(pg.ViewBox):
         return QPoint(int(position.x()), int(position.y()))
 
     def _scene_pos(self, event: Any) -> QPointF:
+        # QGraphicsSceneMouseEvent positions are already in scene space; the
+        # widget-level QMouseEvent (hover) needs mapping through the view.
+        scene_pos = getattr(event, "scenePos", None)
+        if callable(scene_pos):
+            return QPointF(scene_pos())
         return self.mapToScene(self._local_pos(event))
+
+    def _global_pos(self, event: Any) -> QPoint:
+        """Screen position of a press, for either event flavour.
+
+        ``QGraphicsSceneMouseEvent`` exposes ``screenPos()``; only widget-level
+        ``QMouseEvent`` has ``globalPosition()``/``globalPos()``.
+        """
+        screen_pos = getattr(event, "screenPos", None)
+        if callable(screen_pos):
+            point = screen_pos()
+            return point.toPoint() if isinstance(point, QPointF) else QPoint(point)
+        global_pos = getattr(event, "globalPosition", None)
+        if callable(global_pos):
+            return global_pos().toPoint()
+        legacy_pos = getattr(event, "globalPos", None)
+        if callable(legacy_pos):
+            return QPoint(legacy_pos())
+        return QPoint(0, 0)
 
     # -- events ---------------------------------------------------------- #
     def mousePressEvent(self, event: Any) -> None:
-        global_pos = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else event.globalPos()
+        global_pos = self._global_pos(event)
         if self._canvas._handle_press(self._scene_pos(event), event.button(), global_pos):
             event.accept()
             return
