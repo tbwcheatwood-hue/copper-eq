@@ -30,6 +30,10 @@ class FakeController:
         self.panic_calls = 0
         self.restarts = 0
         self.released: list[str | None] = []
+        self.volume = 100.0
+        self.partial: list[list[tuple[str, str, float]]] = []
+        self.moved_streams: list[tuple[str, str]] = []
+        self.moved_to: list[str] = []
         self._target = target
         self._sinks = sinks or [
             SinkInfo(
@@ -86,6 +90,23 @@ class FakeController:
     def control_values(self) -> dict[str, float]:
         return {}
 
+    def sink_volume_percent(self, default: float = 100.0) -> float:
+        """Stand-in for reading the sink volume (feeds the ISO 226 stage)."""
+        return self.volume if self.volume is not None else default
+
+    def apply_live_partial(
+        self, params: list[tuple[str, str, float]], rate: int = 48000
+    ) -> CommandResult:
+        """Apply a subset of control ports without touching the whole state."""
+        if not self.running:
+            return CommandResult(False, "", "filter chain is not running")
+        self.partial.append(list(params))
+        return CommandResult(True, f"{len(params)} control(s)")
+
+    def move_stream(self, stream_id: str, target: str) -> CommandResult:
+        self.moved_streams.append((stream_id, target))
+        return CommandResult(True, f"moved {stream_id}")
+
     # -- routing ---------------------------------------------------------- #
     def sinks(self) -> list[SinkInfo]:
         return list(self._sinks)
@@ -104,6 +125,7 @@ class FakeController:
         return self.current_default == filter_chain.SINK_NODE_NAME
 
     def move_streams(self, target: str) -> CommandResult:
+        self.moved_to.append(target)
         return CommandResult(True, f"moved 0 stream(s) to {target}")
 
     def resolve_target(self, preferred: str | None = None) -> str | None:

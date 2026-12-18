@@ -22,15 +22,23 @@ from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
 __all__ = [
     "DeviceWatcher",
+    "PortInfo",
     "SinkInfo",
     "SourceInfo",
     "classify_event_line",
+    "parse_card_profiles",
+    "parse_pactl_ports",
     "parse_pactl_sinks",
     "parse_pactl_sources",
     "parse_pw_dump",
+    "parse_pw_dump_ports",
     "parse_pw_dump_sources",
     "parse_wpctl_status",
     "pick_hardware_sink",
+    "pick_stereo_profile",
+    "pick_surround_profile",
+    "port_signature",
+    "profile_command",
 ]
 
 _LOGGER = logging.getLogger(__name__)
@@ -107,7 +115,10 @@ class SinkInfo:
     is_copper: bool = False
     # -- added detail, all optional so old constructions keep working ------ #
     rate: int = 0
+    #: Negotiated channel count; 0 means "not reported" (treated as stereo).
     channels: int = 0
+    #: Speaker names in stream order (``("FL", "FR", "FC", "LFE", "RL", "RR")``).
+    channel_map: tuple[str, ...] = ()
     form_factor: str = ""
     bus: str = ""
     serial: str = ""
@@ -122,6 +133,16 @@ class SinkInfo:
     @property
     def display_name(self) -> str:
         return self.description or self.nick or self.name or f"sink {self.id}"
+
+    @property
+    def is_surround(self) -> bool:
+        """True when this sink carries a 5.1 (or bigger) multichannel stream."""
+        return self.channels >= 6 or "LFE" in self.channel_map
+
+    @property
+    def channel_count(self) -> int:
+        """Negotiated channel count, at least 2."""
+        return self.channels if self.channels > 0 else 2
 
     @property
     def key(self) -> str:
@@ -159,6 +180,33 @@ class SinkInfo:
         if self.channels > 0:
             parts.append(f"{self.channels} ch")
         return " · ".join(parts)
+
+
+@dataclass(frozen=True, slots=True)
+class PortInfo:
+    """One hardware port of an audio sink (headphones, speakers, HDMI...).
+
+    Ports matter because a single USB DAC or an ALSA card usually exposes
+    several of them and the user changes between them with a jack instead of
+    switching the whole device.  ``key`` therefore combines the owning node
+    and the port, which makes it a stable identity for preset binding.
+    """
+
+    id: int
+    name: str
+    description: str = ""
+    device: str = ""
+    direction: str = ""
+    available: bool = True
+    active: bool = False
+
+    @property
+    def display_name(self) -> str:
+        return self.description or self.name or f"port {self.id}"
+
+    @property
+    def key(self) -> str:
+        return f"{self.device}:{self.name}" if self.device else self.name
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,6 +335,79 @@ def _rate_and_channels(info: dict[str, object], properties: dict[str, object]) -
     return rate, channels
 
 
+#: Plain names the parsers map onto the canonical HDMI LPCM order.
+_CHANNEL_ALIASES: dict[str, str] = {
+    "FL": "FL",
+    "FRONT-LEFT": "FL",
+    "FRONT_LEFT": "FL",
+    "FR": "FR",
+    "FRONT-RIGHT": "FR",
+    "FRONT_RIGHT": "FR",
+    "FC": "FC",
+    "FRONT-CENTER": "FC",
+    "FRONT_CENTER": "FC",
+    "MONO": "FC",
+    "LFE": "LFE",
+    "LFE1": "LFE",
+    "LOW-FREQUENCY": "LFE",
+    "LOW_FREQUENCY": "LFE",
+    "RL": "RL",
+    "REAR-LEFT": "RL",
+    "REAR_LEFT": "RL",
+    "SL": "RL",
+    "SIDE-LEFT": "RL",
+    "SIDE_LEFT": "RL",
+    "RR": "RR",
+    "REAR-RIGHT": "RR",
+    "REAR_RIGHT": "RR",
+    "SR": "RR",
+    "SIDE-RIGHT": "RR",
+    "SIDE_RIGHT": "RR",
+}
+
+
+def normalize_channel_names(values: object) -> tuple[str, ...]:
+    """Canonical speaker names from a list or a bracketed spa-json string."""
+    names: list[str] = []
+    if isinstance(values, str):
+        text = values.strip().strip("[]")
+        parts = [part.strip().strip('"') for part in re.split(r"[\s,]+", text)]
+    elif isinstance(values, (list, tuple)):
+        parts = [_text(part).strip() for part in values]
+    else:
+        return ()
+    for part in parts:
+        key = part.upper().replace(" ", "")
+        canonical = _CHANNEL_ALIASES.get(key)
+        if canonical and canonical not in names:
+            names.append(canonical)
+    return tuple(names)
+
+
+def _channel_map(properties: dict[str, object], info: dict[str, object]) -> tuple[str, ...]:
+    """Speaker names from node properties or the negotiated format params."""
+    for key in ("audio.position", "audio.channelmap", "channelmap", "channel.map"):
+        found = normalize_channel_names(properties.get(key))
+        if found:
+            return found
+    params = info.get("params")
+    if isinstance(params, dict):
+        for key in ("Format", "EnumFormat"):
+            entries = params.get(key)
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                fmt = entry.get("format")
+                if not isinstance(fmt, dict):
+                    continue
+                found = normalize_channel_names(fmt.get("position") or fmt.get("channels"))
+                if found:
+                    return found
+    return ()
+
+
 def _is_monitor_node(name: str, properties: dict[str, object]) -> bool:
     return (
         name.endswith(".monitor")
@@ -333,6 +454,7 @@ def _sink_from_node(node: object) -> SinkInfo | None:
     )
     rate, channels = _rate_and_channels(info, properties)
     transport = _transport(name, description, properties)
+    channel_map = _channel_map(properties, info)
     return SinkInfo(
         id=_as_int(node.get("id"), 0),
         name=name or f"node-{_as_int(node.get('id'), 0)}",
@@ -343,7 +465,8 @@ def _sink_from_node(node: object) -> SinkInfo | None:
         is_hardware=False if is_copper else _looks_hardware(name, description, properties),
         is_copper=is_copper,
         rate=rate,
-        channels=channels,
+        channels=channels or len(channel_map),
+        channel_map=channel_map,
         form_factor=_text(transport["form_factor"]),
         bus=_text(transport["bus"]),
         serial=_text(transport["serial"]),
@@ -431,6 +554,120 @@ def _dedupe_sources(sources: list[SourceInfo]) -> list[SourceInfo]:
     return unique
 
 
+def parse_pw_dump_ports(data: str | list | dict | None) -> list[PortInfo]:
+    """Every sink port reported by ``pw-dump`` (headphones, speakers, HDMI)."""
+    objects = _payload(data)
+    if not objects:
+        return []
+    node_names: dict[int, str] = {}
+    for node in objects:
+        if not isinstance(node, dict) or node.get("type") != "PipeWire:Interface:Node":
+            continue
+        info = node.get("info")
+        props = (info or {}).get("props") if isinstance(info, dict) else {}
+        props = props if isinstance(props, dict) else {}
+        node_id = _as_int(node.get("id"), 0)
+        name = _text(props.get("node.name"))
+        if node_id and name:
+            node_names[node_id] = name
+
+    ports: list[PortInfo] = []
+    seen: set[tuple[str, str]] = set()
+    for port in objects:
+        if not isinstance(port, dict) or port.get("type") != "PipeWire:Interface:Port":
+            continue
+        info = port.get("info")
+        props = (info or {}).get("props") if isinstance(info, dict) else {}
+        props = props if isinstance(props, dict) else {}
+        name = _text(props.get("port.name")) or _text(props.get("port.alias"))
+        if not name:
+            continue
+        direction = _text(props.get("port.direction")).lower()
+        # Audio reaches a sink through its input ports; ignore stream ports.
+        if direction and direction not in ("in", "input"):
+            continue
+        node_id = _as_int(props.get("node.id"), 0)
+        device = node_names.get(node_id, "")
+        if not device:
+            continue
+        state = _text(info.get("state")).lower() if isinstance(info, dict) else ""
+        identifier = (device, name)
+        if identifier in seen:
+            continue
+        seen.add(identifier)
+        ports.append(
+            PortInfo(
+                id=_as_int(port.get("id"), 0),
+                name=name,
+                description=_text(props.get("port.alias")) or name,
+                device=device,
+                direction="in",
+                available=state not in ("error", "unavailable"),
+                active=state == "running",
+            )
+        )
+    return ports
+
+
+def parse_pactl_ports(text: str | None) -> list[PortInfo]:
+    """Parse the ``Ports:`` blocks of ``pactl list sinks``."""
+    ports: list[PortInfo] = []
+    device = ""
+    active_port = ""
+    in_ports = False
+    for raw in (text or "").splitlines():
+        line = raw.rstrip()
+        stripped = line.strip()
+        if stripped.startswith("Name:") and not device:
+            device = stripped.split(":", 1)[1].strip()
+            continue
+        if stripped.startswith("Active Port:"):
+            active_port = stripped.split(":", 1)[1].strip()
+            continue
+        if stripped.startswith("Ports:"):
+            in_ports = True
+            continue
+        if in_ports:
+            if not line.startswith("\t\t") and not line.startswith("    "):
+                in_ports = False
+                continue
+            name = stripped.split(":", 1)[0].strip()
+            if not name or ":" not in stripped:
+                continue
+            description = stripped.split(":", 1)[1].strip()
+            lowered = description.lower()
+            available = not ("available: no" in lowered or "not available" in lowered)
+            ports.append(
+                PortInfo(
+                    id=len(ports),
+                    name=name,
+                    description=description.split("(type:")[0].strip() or name,
+                    device=device,
+                    direction="in",
+                    available=available,
+                    active=name == active_port,
+                )
+            )
+    return ports
+
+
+def port_signature(
+    sinks: list[SinkInfo],
+    ports: list[PortInfo] | None = None,
+    default_name: str = "",
+) -> str:
+    """A compact fingerprint of the active output device *and* its port.
+
+    Any change to the sink set, the active port or the default sink produces a
+    different string, so the watcher can tell a real switch from a poll tick.
+    """
+    names = ",".join(sorted(sink.key for sink in sinks))
+    active_ports = ",".join(
+        sorted(f"{info.device}:{info.name}" for info in (ports or []) if info.active)
+    )
+    return f"{default_name}|{active_ports}|{names}"
+
+
 def parse_pw_dump(data: str | list | dict | None) -> list[SinkInfo]:
     """Parse ``pw-dump`` output into sinks.  Never raises."""
     payload = _payload(data)
@@ -512,6 +749,16 @@ def _parse_pactl_objects(
             properties.get("audio.rate"), 0
         )
         channels = _as_int(properties.get("audio.channels"), 0)
+        sample = current.get("sample_specification")
+        if isinstance(sample, str):
+            match = re.search(r"(\d+)ch", sample)
+            if match:
+                channels = max(channels, _as_int(match.group(1), 0))
+            rate_match = re.search(r"(\d+)\s*Hz", sample)
+            if rate_match:
+                rate = rate or _as_int(rate_match.group(1), 0)
+        channel_map = normalize_channel_names(current.get("channel_map"))
+        channels = channels or len(channel_map)
         form_factor = _text(transport["form_factor"])
         bus = _text(transport["bus"])
         state = _text(current.get("state")).lower()
@@ -530,6 +777,7 @@ def _parse_pactl_objects(
                     is_copper=is_copper,
                     rate=rate,
                     channels=channels,
+                    channel_map=channel_map,
                     form_factor=form_factor,
                     bus=bus,
                     state=state,
@@ -592,11 +840,78 @@ def _parse_pactl_objects(
             current["flags"] = stripped.split(":", 1)[1].strip()
         elif stripped.startswith("State:"):
             current["state"] = stripped.split(":", 1)[1].strip()
+        elif stripped.startswith("Sample Specification:"):
+            current["sample_specification"] = stripped.split(":", 1)[1].strip()
+        elif stripped.startswith("Channel Map:"):
+            current["channel_map"] = stripped.split(":", 1)[1].strip()
 
     flush()
     if sink:
         return _dedupe(list(objects))
     return _dedupe_sources(list(objects))
+
+
+#: Card profile rows as ``pactl list cards`` prints them.
+_CARD_PROFILE_RE = re.compile(r"^(output:[^:\s]+):\s")
+
+
+def parse_card_profiles(text: str | None) -> list[str]:
+    """Profile names from ``pactl list cards`` (e.g. ``output:hdmi-surround``)."""
+    profiles: list[str] = []
+    for raw in (text or "").splitlines():
+        match = _CARD_PROFILE_RE.match(raw.strip())
+        if not match:
+            continue
+        name = match.group(1)
+        if name not in profiles:
+            profiles.append(name)
+    return profiles
+
+
+def _extra_index(name: str) -> int:
+    match = re.search(r"-extra(\d+)$", name)
+    return _as_int(match.group(1), 0) if match else 0
+
+
+def pick_surround_profile(profiles: list[str] | tuple[str, ...]) -> str | None:
+    """The HDMI 5.1 profile to switch to, or ``None`` when the card has none."""
+    names = [str(name) for name in (profiles or [])]
+    if "output:hdmi-surround" in names:
+        return "output:hdmi-surround"
+    extra = sorted(
+        (name for name in names if re.fullmatch(r"output:hdmi-surround-extra\d+", name)),
+        key=_extra_index,
+    )
+    if extra:
+        return extra[0]
+    for name in names:
+        if "surround" in name.lower():
+            return name
+    return None
+
+
+def pick_stereo_profile(profiles: list[str] | tuple[str, ...]) -> str | None:
+    """The stereo profile to switch back to, or ``None``."""
+    names = [str(name) for name in (profiles or [])]
+    if "output:hdmi-stereo" in names:
+        return "output:hdmi-stereo"
+    for name in names:
+        if "hdmi-stereo" in name.lower():
+            return name
+    for name in names:
+        lowered = name.lower()
+        if "stereo" in lowered and "surround" not in lowered:
+            return name
+    return None
+
+
+def profile_command(card: str, profile: str) -> list[str]:
+    """``pactl`` argv that switches *card* to *profile* (empty when invalid)."""
+    card_text = _text(card).strip()
+    profile_text = _text(profile).strip()
+    if not card_text or not profile_text:
+        return []
+    return ["pactl", "set-card-profile", card_text, profile_text]
 
 
 def parse_wpctl_status(text: str | None) -> dict[str, object]:
@@ -687,12 +1002,17 @@ class DeviceWatcher(QObject):
     sinksChanged = Signal(list)
     sourcesChanged = Signal(list)
     defaultSinkChanged = Signal(object)
+    #: Emitted with the active hardware sink key when the output or its port
+    #: changes.  Never emitted for a poll tick that found nothing new.
+    outputChanged = Signal(str)
 
     def __init__(self, parent=None, *, debounce_ms: int = _DEBOUNCE_MS) -> None:
         super().__init__(parent)
         self._sinks: list[SinkInfo] = []
         self._sources: list[SourceInfo] = []
+        self._ports: list[PortInfo] = []
         self._default: SinkInfo | None = None
+        self._output_signature = ""
         self._event_process: QProcess | None = None
         self._dump_process: QProcess | None = None
         self._default_process: QProcess | None = None
@@ -828,7 +1148,7 @@ class DeviceWatcher(QObject):
         if not sinks:
             self._read_pactl_fallback()
             return
-        self._finish_refresh(sinks, sources)
+        self._finish_refresh(sinks, sources, parse_pw_dump_ports(text))
 
     def _read_pactl_fallback(self) -> None:
         process = QProcess(self)
@@ -847,16 +1167,22 @@ class DeviceWatcher(QObject):
         if process is not None:
             text = bytes(process.readAllStandardOutput().data()).decode("utf-8", "replace")
             process.deleteLater()
-        self._finish_refresh(parse_pactl_sinks(text), [])
+        self._finish_refresh(parse_pactl_sinks(text), [], parse_pactl_ports(text))
 
     def _finish_refresh(
-        self, sinks: list[SinkInfo], sources: list[SourceInfo] | None = None
+        self,
+        sinks: list[SinkInfo],
+        sources: list[SourceInfo] | None = None,
+        ports: list[PortInfo] | None = None,
     ) -> None:
         self._sinks = sinks
         self.sinksChanged.emit(list(sinks))
         if sources is not None:
             self._sources = sources
             self.sourcesChanged.emit(list(sources))
+        if ports is not None:
+            self._ports = ports
+        self._update_output()
         self._read_default_sink()
 
     def _read_default_sink(self) -> None:
@@ -880,10 +1206,37 @@ class DeviceWatcher(QObject):
         self._set_default(sink)
 
     def _set_default(self, sink: SinkInfo | None) -> None:
-        if sink == self._default:
-            return
+        changed = sink != self._default
         self._default = sink
-        self.defaultSinkChanged.emit(sink)
+        if changed:
+            self.defaultSinkChanged.emit(sink)
+        self._update_output()
+
+    # -- output / port tracking --------------------------------------------
+    def active_output_key(self) -> str:
+        """The hardware sink the equalizer should play into."""
+        default = self._default
+        if default is not None and not default.is_copper:
+            return default.key
+        hardware = pick_hardware_sink(self._sinks)
+        return hardware.key if hardware is not None else ""
+
+    def _update_output(self) -> None:
+        """Emit :attr:`outputChanged` only when device or port really changed."""
+        signature = port_signature(self._sinks, self._ports, self.active_output_key())
+        if signature == self._output_signature:
+            return
+        first = not self._output_signature
+        self._output_signature = signature
+        key = self.active_output_key()
+        if key or not first:
+            self.outputChanged.emit(key)
+
+    def current_ports(self) -> list[PortInfo]:
+        return list(self._ports)
+
+    def current_output_signature(self) -> str:
+        return self._output_signature
 
     # -- accessors --------------------------------------------------------- #
     def current_sinks(self) -> list[SinkInfo]:
